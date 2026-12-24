@@ -14,11 +14,11 @@
     const ROOM_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
     const MAX_TEXT = 2000;
-    const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
-    const MAX_VIDEO_BYTES = 5 * 1024 * 1024;
+    const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+    const MAX_VIDEO_BYTES = 25 * 1024 * 1024;
     const AVATAR_MAX_BYTES = 512 * 1024;
     const AVATAR_SIZE = 256;
-    const FILE_MAX_BYTES = 10 * 1024 * 1024;
+    const FILE_MAX_BYTES = 25 * 1024 * 1024;
     const MAX_AUDIO_SECONDS = 60;
     const MAX_VIDEO_SECONDS = 30;
     const MAX_RECONNECT_ATTEMPTS = 6;
@@ -27,6 +27,8 @@
         "Trending", "Funny", "Reactions", "Love", "Sad", "Celebration", "Cool"
     ];
 
+    /* Media stored in Backblaze B2 is served by our own server at /api/files/<id>?inline=1 */
+    const FILE_URL_RE = /^\/api\/files\/\d+\?inline=1$/;
     const IMAGE_DATA_RE = /^data:image\/(?:png|jpe?g|gif|webp);base64,/i;
     const AUDIO_DATA_RE = /^data:audio\/(?:webm|ogg|mp4|mpeg|wav|aac|x-m4a)(?:;[^,;]*)*;base64,/i;
     const VIDEO_DATA_RE = /^data:video\/(?:webm|mp4|ogg|quicktime)(?:;[^,;]*)*;base64,/i;
@@ -1171,6 +1173,17 @@
         const type = metadata?.type;
         const url = String(metadata?.url || "");
 
+        if (["image", "video", "audio"].includes(type) && FILE_URL_RE.test(url)) {
+            /* Stored in Backblaze: the server sends it as a download (no ?inline). */
+            const ext = MEDIA_EXTENSIONS[String(metadata.mime || "").split("/")[1] || ""] || "bin";
+            const given = String(metadata.name || "").trim();
+
+            return {
+                href: url.replace("?inline=1", ""),
+                name: given || `${type}-${messageId ?? Date.now()}.${ext}`
+            };
+        }
+
         const valid =
             (type === "image" && IMAGE_DATA_RE.test(url)) ||
             (type === "video" && VIDEO_DATA_RE.test(url)) ||
@@ -1280,7 +1293,7 @@
         if (type === "file") return buildFileCard(metadata);
         if (type === "link") return buildLinkButton(metadata);
 
-        if ((type === "gif" && isGiphyUrl(url)) || (type === "image" && IMAGE_DATA_RE.test(url))) {
+        if ((type === "gif" && isGiphyUrl(url)) || (type === "image" && (FILE_URL_RE.test(url) || IMAGE_DATA_RE.test(url)))) {
             const img = el("img", "rounded-lg object-contain");
             img.src = url;
             img.alt = type === "gif" ? "GIF" : String(metadata.name || "image");
@@ -1289,7 +1302,7 @@
             return img;
         }
 
-        if (type === "video" && VIDEO_DATA_RE.test(url)) {
+        if (type === "video" && (FILE_URL_RE.test(url) || VIDEO_DATA_RE.test(url))) {
             const video = el("video", "rounded-lg");
             video.controls = true;
             video.preload = "metadata";
@@ -1299,7 +1312,7 @@
             return video;
         }
 
-        if (type === "audio" && AUDIO_DATA_RE.test(url)) {
+        if (type === "audio" && (FILE_URL_RE.test(url) || AUDIO_DATA_RE.test(url))) {
             /* Same gradient "recorded message" player as the rest of the design. */
             const wrapper = el("div", "recorded-message");
             const inner = el("div", "recorded-message-inner");
@@ -1402,7 +1415,18 @@
             const download = el("button", "msg-action", "⬇ Download");
             download.type = "button";
             download.title = "Download";
-            on(download, "click", () => downloadDataUrl(downloadInfo.url, downloadInfo.name));
+            on(download, "click", () => {
+                if (downloadInfo.href) {
+                    const link = document.createElement("a");
+                    link.href = downloadInfo.href;
+                    link.download = downloadInfo.name;
+                    document.body.appendChild(link);
+                    link.click();
+                    link.remove();
+                } else {
+                    downloadDataUrl(downloadInfo.url, downloadInfo.name);
+                }
+            });
             footer.appendChild(download);
         }
 
@@ -1476,6 +1500,38 @@
         input.click();
     }
 
+    /* Images, videos and voice messages are uploaded to the server, which keeps them in Backblaze B2. */
+    async function uploadChatMedia(blob, name, mime) {
+        if (!state.room) throw new Error("Join a room first.");
+
+        const uploaded = await api(
+            `/api/rooms/${encodeURIComponent(state.room)}/files?name=${encodeURIComponent(name)}&type=${encodeURIComponent(mime || blob.type || "")}`,
+            { method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: blob }
+        );
+
+        if (!uploaded?.fileId) throw new Error("Upload failed.");
+
+        return uploaded;
+    }
+
+    async function sendChatMedia(kind, blob, name, mime) {
+        if (!state.socket || state.socket.readyState !== WebSocket.OPEN || !state.room) {
+            toast("Not connected to the chat yet.");
+            return false;
+        }
+
+        if (blob.size > 1024 * 1024) toast("Uploading...");
+
+        const uploaded = await uploadChatMedia(blob, name, mime);
+
+        return sendMessage("", { type: kind, fileId: uploaded.fileId });
+    }
+
+    function mediaExtension(mime, fallback) {
+        const sub = String(mime || "").split("/")[1] || "";
+        return MEDIA_EXTENSIONS[sub.toLowerCase()] || fallback;
+    }
+
     async function handleUploadChange(event) {
         const input = event.target;
         const file = input.files?.[0];
@@ -1492,20 +1548,12 @@
         }
 
         try {
-            const dataUrl = await blobToDataUrl(file);
-            const accepted = isVideo ? VIDEO_DATA_RE : IMAGE_DATA_RE;
-
-            if (!accepted.test(dataUrl)) {
-                toast("This file type is not supported.");
-                return;
-            }
-
-            sendMessage("", {
-                type: isVideo ? "video" : "image",
-                url: dataUrl,
-                mimeType: file.type,
-                name: String(file.name || "").slice(0, 120)
-            });
+            await sendChatMedia(
+                isVideo ? "video" : "image",
+                file,
+                String(file.name || (isVideo ? "video" : "image")).slice(0, 120),
+                file.type
+            );
         } catch (error) {
             toast(error.message || "Could not upload the file.");
         }
@@ -1567,12 +1615,12 @@
             }
 
             try {
-                const url = await blobToDataUrl(blob);
-                if (!AUDIO_DATA_RE.test(url)) {
-                    toast("Voice format not supported.");
-                    return;
-                }
-                sendMessage("", { type: "audio", url, mimeType: baseType });
+                await sendChatMedia(
+                    "audio",
+                    blob,
+                    `voice-message.${mediaExtension(baseType, "webm")}`,
+                    baseType
+                );
             } catch (error) {
                 toast(error.message || "Could not send the voice message.");
             }
@@ -1719,15 +1767,24 @@
         canvas.height = Math.round(preview.videoHeight * scale);
         canvas.getContext("2d").drawImage(preview, 0, 0, canvas.width, canvas.height);
 
-        const dataUrl = canvas.toDataURL("image/jpeg", 0.8);
+        const blob = await canvasToBlob(canvas, "image/jpeg", 0.8);
 
-        if (dataUrl.length * 0.75 > MAX_IMAGE_BYTES) {
+        if (!blob) {
+            toast("Could not take the photo.");
+            return;
+        }
+
+        if (blob.size > MAX_IMAGE_BYTES) {
             toast("Photo is too large.");
             return;
         }
 
-        if (sendMessage("", { type: "image", url: dataUrl, mimeType: "image/jpeg", name: "photo.jpg" })) {
-            closeCamera();
+        try {
+            if (await sendChatMedia("image", blob, "photo.jpg", "image/jpeg")) {
+                closeCamera();
+            }
+        } catch (error) {
+            toast(error.message || "Could not send the photo.");
         }
     }
 
@@ -1776,12 +1833,8 @@
             }
 
             try {
-                const url = await blobToDataUrl(blob);
-                if (VIDEO_DATA_RE.test(url) &&
-                    sendMessage("", { type: "video", url, mimeType: baseType, name: "video" })) {
+                if (await sendChatMedia("video", blob, `video.${mediaExtension(baseType, "webm")}`, baseType)) {
                     closeCamera();
-                } else {
-                    toast("Video format not supported.");
                 }
             } catch (error) {
                 toast(error.message || "Could not send the video.");
