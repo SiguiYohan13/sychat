@@ -1,6 +1,12 @@
-
+/* SY Chat - private Admin Console (served at /admin, site admins only).
+ * No inline styles/handlers: compatible with the server's strict CSP.
+ */
 (() => {
     "use strict";
+
+    /* ------------------------------------------------------------------ */
+    /* State / helpers                                                    */
+    /* ------------------------------------------------------------------ */
 
     const TABS = ["overview", "users", "rooms", "reports", "notify"];
     const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
@@ -22,10 +28,11 @@
         users: [],
         rooms: [],
         reports: [],
+        storage: null,
         userSearch: "",
-        userFilter: "all", 
+        userFilter: "all",        // all | admins | banned
         roomSearch: "",
-        reportFilter: "open",
+        reportFilter: "open",     // open | all
         notify: { target: "all", username: "", room: "", text: "", file: null, previewUrl: "", sending: false },
         renderedTab: null,
         timer: null
@@ -205,12 +212,15 @@
         if (!quiet && main) main.replaceChildren(empty("Loading..."));
 
         try {
-            const [stats, users, rooms, reports] = await Promise.all([
+            const [stats, users, rooms, reports, storage] = await Promise.all([
                 api("/api/admin/stats"),
                 api("/api/admin/users"),
                 api("/api/admin/rooms"),
-                api("/api/admin/reports")
+                api("/api/admin/reports"),
+                api("/api/admin/storage").catch(() => null)
             ]);
+
+            state.storage = storage;
 
             state.stats = stats;
             state.users = users?.users || [];
@@ -434,7 +444,94 @@
 
         panels.append(reportsCard, roomsCard, usersCard);
 
-        main.replaceChildren(section("Overview", "Live numbers for the whole site. Refreshes every 30 seconds."), grid, panels);
+        main.replaceChildren(
+            section("Overview", "Live numbers for the whole site. Refreshes every 30 seconds."),
+            grid,
+            panels,
+            renderStorageCard()
+        );
+    }
+
+    /* ---- Media storage (Backblaze B2) ---- */
+
+    async function migrateStorage(buttonNode) {
+        buttonNode.disabled = true;
+
+        let moved = 0;
+        let failed = 0;
+
+        try {
+            for (let round = 0; round < 200; round += 1) {
+                const result = await post("/api/admin/storage/migrate", {});
+
+                moved += Number(result?.moved) || 0;
+                failed += Number(result?.failed) || 0;
+                buttonNode.textContent = `Moving... ${moved} done`;
+
+                const remaining = Object.values(result?.legacy || {}).reduce((sum, n) => sum + Number(n), 0);
+                if (remaining === 0 || !result?.moved) break;
+            }
+
+            toast(
+                failed
+                    ? `${moved} moved, ${failed} failed (see the server logs).`
+                    : `${plural(moved, "item")} moved to Backblaze.`
+            );
+        } catch (error) {
+            toast(error.message || "The move failed.");
+        }
+
+        await loadAll(true);
+    }
+
+    function renderStorageCard() {
+        const card = el("div", "admin-card admin-storage");
+        card.appendChild(el("h3", "admin-card-title", "Media storage"));
+
+        const info = state.storage;
+
+        if (!info) {
+            card.appendChild(empty("Storage status is not available."));
+            return card;
+        }
+
+        const head = el("div", "dash-title");
+
+        if (info.mode === "b2") head.appendChild(tag("Backblaze B2 connected", "live"));
+        else if (info.mode === "database") head.appendChild(tag("PostgreSQL (development only)", "danger"));
+        else head.appendChild(tag("Not configured", "danger"));
+
+        if (info.bucket) head.appendChild(el("span", "dash-meta", `bucket ${info.bucket} · ${info.endpoint}`));
+        card.appendChild(head);
+
+        const legacy = info.legacy || {};
+        const total = Number(legacy.files || 0) + Number(legacy.notificationImages || 0) +
+            Number(legacy.avatars || 0) + Number(legacy.inlineMedia || 0);
+
+        if (info.mode === "unavailable") {
+            card.appendChild(el(
+                "p",
+                "admin-hint",
+                "Uploads are disabled until B2_BUCKET, B2_KEY_ID and B2_APPLICATION_KEY are set on the server."
+            ));
+        } else if (info.mode === "b2" && total > 0) {
+            card.appendChild(el(
+                "p",
+                "admin-hint",
+                `${plural(total, "item")} still stored in the database: ${plural(Number(legacy.files || 0), "file")}, ` +
+                `${plural(Number(legacy.inlineMedia || 0), "photo/video/voice message")} sent before Backblaze, ` +
+                `${plural(Number(legacy.avatars || 0), "avatar")}, ${plural(Number(legacy.notificationImages || 0), "notification image")}.`
+            ));
+
+            const move = el("button", "admin-send-btn", "Move everything to Backblaze");
+            move.type = "button";
+            on(move, "click", () => migrateStorage(move));
+            card.appendChild(move);
+        } else if (info.mode === "b2") {
+            card.appendChild(el("p", "admin-hint", "Every image, video, voice message, file and avatar is stored in Backblaze B2."));
+        }
+
+        return card;
     }
 
     /* ---- Users ---- */
@@ -812,6 +909,7 @@
             remove.classList.toggle("hidden", !form.file);
         };
 
+        /* --- Events --- */
         on(textarea, "input", () => {
             form.text = textarea.value;
             counter.textContent = `${form.text.length} / ${MAX_TEXT}`;
@@ -995,6 +1093,10 @@
         card.appendChild(foot);
         return card;
     }
+
+    /* ------------------------------------------------------------------ */
+    /* Start                                                              */
+    /* ------------------------------------------------------------------ */
 
     function wire() {
         TABS.forEach((name) => on($(`admin-nav-${name}`), "click", () => {
