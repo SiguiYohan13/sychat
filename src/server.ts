@@ -15,6 +15,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import { createServer } from "node:http";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
+import { pipeline, type Readable } from "node:stream";
 import { z } from "zod";
 
 const isProd = process.env.NODE_ENV === "production";
@@ -33,26 +34,60 @@ if (!DATABASE_URL) {
 }
 
 /*
- * Database SSL (DATABASE_SSL):
- *   unset / "auto" -> SSL only for Render's EXTERNAL url (host ends with
- *                     .render.com). Render's INTERNAL url needs no SSL.
+ * "sslmode" in DATABASE_URL: node-postgres prints a SECURITY WARNING when it
+ * sees prefer / require / verify-ca (they currently behave like verify-full).
+ * We remove it from the URL and apply the same behavior ourselves, so nothing
+ * changes except that the warning disappears.
+ */
+const sslModeMatch = DATABASE_URL.match(/[?&]sslmode=([^&#]*)/i);
+
+const urlSslMode = sslModeMatch
+  ? decodeURIComponent(sslModeMatch[1]).trim().toLowerCase()
+  : null;
+
+const POOL_CONNECTION_STRING = DATABASE_URL.replace(
+  /([?&])sslmode=[^&#]*(&|$)/i,
+  (_match, prefix: string, suffix: string) =>
+    suffix === "&" ? prefix : "",
+).replace(/[?&]$/, "");
+
+/*
+ * Database SSL (DATABASE_SSL, checked first; otherwise sslmode in the URL;
+ * otherwise automatic):
  *   "false"        -> never use SSL
  *   "require"      -> SSL without certificate verification
  *   "verify"       -> SSL with full certificate verification
+ *   (nothing set)  -> SSL only for Render's EXTERNAL url (host ends with
+ *                     .render.com). Render's INTERNAL url needs no SSL.
  */
 function databaseSsl(): false | { rejectUnauthorized: boolean } {
-  const mode = (process.env.DATABASE_SSL ?? "auto").trim().toLowerCase();
+  const configured = process.env.DATABASE_SSL?.trim().toLowerCase();
 
-  if (["false", "off", "disable", "0", "no"].includes(mode)) {
-    return false;
+  if (configured) {
+    if (["false", "off", "disable", "0", "no"].includes(configured)) {
+      return false;
+    }
+
+    if (configured === "verify") {
+      return { rejectUnauthorized: true };
+    }
+
+    if (["true", "on", "require", "1", "yes"].includes(configured)) {
+      return { rejectUnauthorized: false };
+    }
   }
 
-  if (mode === "verify") {
+  if (urlSslMode) {
+    if (["disable", "allow"].includes(urlSslMode)) {
+      return false;
+    }
+
+    if (urlSslMode === "no-verify") {
+      return { rejectUnauthorized: false };
+    }
+
+    /* prefer, require, verify-ca, verify-full: same as before (verified). */
     return { rejectUnauthorized: true };
-  }
-
-  if (["true", "on", "require", "1", "yes"].includes(mode)) {
-    return { rejectUnauthorized: false };
   }
 
   try {
@@ -67,7 +102,7 @@ function databaseSsl(): false | { rejectUnauthorized: boolean } {
 }
 
 const pool = new Pool({
-  connectionString: DATABASE_URL,
+  connectionString: POOL_CONNECTION_STRING,
   max: 10,
   ssl: databaseSsl(),
 });
@@ -134,6 +169,249 @@ if (livekitConfigured) {
     );
   } catch (_) {
     console.warn("[meeting] LIVEKIT_URL is not a valid URL.");
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Media storage: Backblaze B2 (S3-compatible API)                            */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * Every uploaded image, video, audio, file, avatar and notification image is
+ * stored in a PRIVATE Backblaze B2 bucket. Nothing in the bucket is public: the
+ * browser always asks THIS server (which checks the session and the room
+ * membership) and the server streams the object from B2.
+ *
+ *   B2_BUCKET           the bucket NAME (not the bucket ID)
+ *   B2_KEY_ID           application key ID
+ *   B2_APPLICATION_KEY  application key (the secret part)
+ *   B2_ENDPOINT         S3 endpoint, default s3.us-west-004.backblazeb2.com
+ *   B2_REGION           taken from the endpoint when not set (us-west-004)
+ *
+ * Without these variables, development falls back to PostgreSQL, while
+ * production refuses uploads, so a missing setting never silently fills the
+ * database.
+ */
+const b2Bucket = (process.env.B2_BUCKET ?? "").trim();
+const b2KeyId = (process.env.B2_KEY_ID ?? "").trim();
+const b2ApplicationKey = (process.env.B2_APPLICATION_KEY ?? "").trim();
+
+const b2Endpoint = (
+  process.env.B2_ENDPOINT ?? "s3.us-west-004.backblazeb2.com"
+)
+  .trim()
+  .replace(/^https?:\/\//i, "")
+  .replace(/\/+$/, "");
+
+const b2Region = (
+  process.env.B2_REGION ??
+  /^s3\.([a-z0-9-]+)\.backblazeb2\.com$/i.exec(b2Endpoint)?.[1] ??
+  "us-west-004"
+).trim();
+
+const b2Configured = Boolean(b2Bucket && b2KeyId && b2ApplicationKey);
+
+const storageMode: "b2" | "database" | "unavailable" = b2Configured
+  ? "b2"
+  : isProd
+    ? "unavailable"
+    : "database";
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/* The AWS SDK is loaded on first use (it is installed by the build command). */
+let b2ClientPromise: Promise<{ sdk: any; client: any }> | null = null;
+
+function b2() {
+  if (!b2ClientPromise) {
+    b2ClientPromise = import("@aws-sdk/client-s3").then((sdk: any) => ({
+      sdk,
+      client: new sdk.S3Client({
+        region: b2Region,
+        endpoint: `https://${b2Endpoint}`,
+        forcePathStyle: true,
+        credentials: {
+          accessKeyId: b2KeyId,
+          secretAccessKey: b2ApplicationKey,
+        },
+        /* Backblaze rejects the newer default checksum headers of the AWS SDK. */
+        requestChecksumCalculation: "WHEN_REQUIRED",
+        responseChecksumValidation: "WHEN_REQUIRED",
+        maxAttempts: 3,
+      }),
+    }));
+
+    b2ClientPromise.catch(() => {
+      b2ClientPromise = null;
+    });
+  }
+
+  return b2ClientPromise;
+}
+
+/* Object keys never contain anything chosen by a user. */
+function newObjectKey(prefix: string): string {
+  return `${prefix}/${new Date().toISOString().slice(0, 10)}/${randomBytes(16).toString("hex")}`;
+}
+
+async function storeObject(
+  key: string,
+  body: Buffer,
+  contentType: string,
+): Promise<void> {
+  const { sdk, client } = await b2();
+
+  await client.send(
+    new sdk.PutObjectCommand({
+      Bucket: b2Bucket,
+      Key: key,
+      Body: body,
+      ContentType: contentType,
+      ContentLength: body.length,
+    }),
+  );
+}
+
+async function removeObject(
+  key: string | null | undefined,
+): Promise<void> {
+  if (!key || !b2Configured) {
+    return;
+  }
+
+  try {
+    const { sdk, client } = await b2();
+
+    await client.send(
+      new sdk.DeleteObjectCommand({ Bucket: b2Bucket, Key: key }),
+    );
+  } catch (error) {
+    console.warn(`[storage] could not delete ${key}: ${errorMessage(error)}`);
+  }
+}
+
+async function removeObjects(
+  keys: Array<string | null | undefined>,
+): Promise<void> {
+  for (const key of keys) {
+    await removeObject(key);
+  }
+}
+
+/* Answers 503 in production when B2 is not configured. */
+function requireStorage(res: Response): boolean {
+  if (storageMode === "unavailable") {
+    res.status(503).json({
+      error:
+        "Media storage is not configured. The administrator must set the Backblaze B2 variables.",
+    });
+
+    return false;
+  }
+
+  return true;
+}
+
+/*
+ * Streams a stored object to the browser, with Range support (video seeking).
+ * The caller sets Content-Type, Content-Disposition and Cache-Control first.
+ */
+async function sendStoredObject(
+  req: Request,
+  res: Response,
+  key: string,
+  totalSize?: number,
+) {
+  const rangeHeader = String(req.headers.range ?? "");
+  const range = /^bytes=\d*-\d*$/.test(rangeHeader) ? rangeHeader : undefined;
+
+  let output: any;
+
+  try {
+    const { sdk, client } = await b2();
+
+    output = await client.send(
+      new sdk.GetObjectCommand({
+        Bucket: b2Bucket,
+        Key: key,
+        Range: range,
+      }),
+    );
+  } catch (error: any) {
+    const status = error?.$metadata?.httpStatusCode;
+
+    res.removeHeader("Content-Type");
+    res.removeHeader("Content-Disposition");
+
+    if (status === 416) {
+      res.setHeader("Content-Range", `bytes */${totalSize ?? "*"}`);
+
+      return res.status(416).end();
+    }
+
+    if (status === 404 || error?.name === "NoSuchKey") {
+      return res.status(404).json({ error: "File not found." });
+    }
+
+    console.error(`[storage] could not read ${key}: ${errorMessage(error)}`);
+
+    return res.status(502).json({
+      error: "The file storage is not reachable. Try again.",
+    });
+  }
+
+  const body = output.Body as Readable | undefined;
+
+  if (!body) {
+    res.removeHeader("Content-Type");
+    res.removeHeader("Content-Disposition");
+
+    return res.status(404).json({ error: "File not found." });
+  }
+
+  if (output.ContentRange) {
+    res.status(206);
+    res.setHeader("Content-Range", String(output.ContentRange));
+  }
+
+  if (typeof output.ContentLength === "number") {
+    res.setHeader("Content-Length", String(output.ContentLength));
+  }
+
+  pipeline(body, res, () => {
+    /* the client closed the connection or the transfer is finished */
+  });
+}
+
+/* Logs one clear line at startup so a wrong bucket name or key is obvious. */
+async function checkStorage() {
+  if (!b2Configured) {
+    console.warn(
+      isProd
+        ? "[storage] Backblaze B2 is NOT configured: uploads are disabled in production. Set B2_BUCKET, B2_KEY_ID and B2_APPLICATION_KEY."
+        : "[storage] Backblaze B2 is not configured: using PostgreSQL for uploads (development only).",
+    );
+
+    return;
+  }
+
+  try {
+    const { sdk, client } = await b2();
+
+    await client.send(
+      new sdk.ListObjectsV2Command({ Bucket: b2Bucket, MaxKeys: 1 }),
+    );
+
+    console.log(
+      `[storage] Backblaze B2 connected (bucket "${b2Bucket}", ${b2Endpoint}).`,
+    );
+  } catch (error) {
+    console.error(
+      `[storage] Could not reach Backblaze B2 bucket "${b2Bucket}": ${errorMessage(error)}. ` +
+        "Check B2_BUCKET (the bucket NAME, not its ID), B2_KEY_ID, B2_APPLICATION_KEY and B2_ENDPOINT.",
+    );
   }
 }
 
@@ -451,7 +729,7 @@ async function notifyUser(
 
 /* Images that no notification uses any more (and are older than 1 hour). */
 async function cleanupOrphanNotificationImages() {
-  await query(
+  const result = await query<{ object_key: string | null }>(
     `
     DELETE FROM notification_images i
     WHERE
@@ -460,8 +738,11 @@ async function cleanupOrphanNotificationImages() {
         SELECT 1 FROM notifications n
         WHERE n.image_id = i.id
       )
+    RETURNING i.object_key
     `,
   );
+
+  void removeObjects(result.rows.map((row) => row.object_key));
 }
 
 /* -------------------------------------------------------------------------- */
@@ -770,6 +1051,13 @@ async function ensureDatabaseSchema() {
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
     `,
+
+    /* Backblaze B2: the bytes live in the bucket, the row keeps the object key. */
+    `ALTER TABLE chat_files ADD COLUMN IF NOT EXISTS object_key TEXT NULL`,
+    `ALTER TABLE chat_files ALTER COLUMN data DROP NOT NULL`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_key TEXT NULL`,
+    `ALTER TABLE notification_images ADD COLUMN IF NOT EXISTS object_key TEXT NULL`,
+    `ALTER TABLE notification_images ALTER COLUMN data DROP NOT NULL`,
   );
 
   for (const sql of upgrades) {
@@ -1379,6 +1667,31 @@ app.put(
       });
     }
 
+    if (!requireStorage(res)) {
+      return;
+    }
+
+    const previous = await query<{ avatar_key: string | null }>(
+      "SELECT avatar_key FROM users WHERE id=$1",
+      [req.session.userId],
+    );
+
+    let key: string | null = null;
+
+    if (storageMode === "b2") {
+      key = newObjectKey(`avatars/${req.session.userId}`);
+
+      try {
+        await storeObject(key, body, mime);
+      } catch (error) {
+        console.error(`[storage] avatar upload failed: ${errorMessage(error)}`);
+
+        return res.status(502).json({
+          error: "Could not save the avatar to storage. Try again.",
+        });
+      }
+    }
+
     const result = await query<{
       avatar_updated_at: Date;
     }>(
@@ -1386,13 +1699,16 @@ app.put(
       UPDATE users
       SET
         avatar_data=$1,
-        avatar_mime=$2,
+        avatar_key=$2,
+        avatar_mime=$3,
         avatar_updated_at=NOW()
-      WHERE id=$3
+      WHERE id=$4
       RETURNING avatar_updated_at
       `,
-      [body, mime, req.session.userId],
+      [key ? null : body, key, mime, req.session.userId],
     );
+
+    void removeObject(previous.rows[0]?.avatar_key);
 
     res.json({
       ok: true,
@@ -1407,17 +1723,25 @@ app.delete(
   requireCsrf,
   avatarLimiter,
   async (req, res) => {
+    const previous = await query<{ avatar_key: string | null }>(
+      "SELECT avatar_key FROM users WHERE id=$1",
+      [req.session.userId],
+    );
+
     await query(
       `
       UPDATE users
       SET
         avatar_data=NULL,
+        avatar_key=NULL,
         avatar_mime=NULL,
         avatar_updated_at=NULL
       WHERE id=$1
       `,
       [req.session.userId],
     );
+
+    void removeObject(previous.rows[0]?.avatar_key);
 
     res.status(204).end();
   },
@@ -1437,12 +1761,14 @@ app.get(
 
     const result = await query<{
       avatar_data: Buffer | null;
+      avatar_key: string | null;
       avatar_mime: string | null;
       avatar_updated_at: Date | null;
     }>(
       `
       SELECT
         avatar_data,
+        avatar_key,
         avatar_mime,
         avatar_updated_at
       FROM users
@@ -1453,7 +1779,7 @@ app.get(
 
     const row = result.rows[0];
 
-    if (!row?.avatar_data || !row.avatar_mime) {
+    if (!row || !row.avatar_mime || (!row.avatar_data && !row.avatar_key)) {
       return res.status(404).json({
         error: "No avatar.",
       });
@@ -1464,11 +1790,18 @@ app.get(
     res.setHeader("ETag", etag);
     res.setHeader("Cache-Control", "private, max-age=300");
 
+    /* Unchanged avatar: answer without touching the bucket. */
     if (req.get("if-none-match") === etag) {
       return res.status(304).end();
     }
 
-    res.type(row.avatar_mime).send(row.avatar_data);
+    res.setHeader("Content-Type", row.avatar_mime);
+
+    if (row.avatar_key) {
+      return sendStoredObject(req, res, row.avatar_key);
+    }
+
+    res.send(row.avatar_data);
   },
 );
 
@@ -2606,6 +2939,8 @@ app.delete(
       },
     );
 
+    const storedKeys = await roomObjectKeys(room.rows[0].id);
+
     await query(
       "DELETE FROM messages WHERE room_id=$1",
       [room.rows[0].id],
@@ -2630,6 +2965,8 @@ app.delete(
       "DELETE FROM rooms WHERE id=$1",
       [room.rows[0].id],
     );
+
+    void removeObjects(storedKeys);
 
     if (clients) {
       for (const ws of clients) {
@@ -3232,6 +3569,329 @@ app.get(
 );
 
 /* -------------------------------------------------------------------------- */
+/* Storage status and migration to Backblaze B2 (admins)                      */
+/* -------------------------------------------------------------------------- */
+
+async function legacyStorageCounts() {
+  const result = await query<{
+    files: number;
+    notification_images: number;
+    avatars: number;
+    inline_media: number;
+  }>(
+    `
+    SELECT
+      (SELECT COUNT(*) FROM chat_files
+        WHERE object_key IS NULL AND data IS NOT NULL)::int AS files,
+      (SELECT COUNT(*) FROM notification_images
+        WHERE object_key IS NULL AND data IS NOT NULL)::int AS notification_images,
+      (SELECT COUNT(*) FROM users
+        WHERE avatar_key IS NULL AND avatar_data IS NOT NULL)::int AS avatars,
+      (SELECT COUNT(*) FROM messages
+        WHERE metadata->>'type' IN ('image', 'video', 'audio')
+          AND metadata->>'url' LIKE 'data:%')::int AS inline_media
+    `,
+  );
+
+  const row = result.rows[0];
+
+  return {
+    files: row?.files ?? 0,
+    notificationImages: row?.notification_images ?? 0,
+    avatars: row?.avatars ?? 0,
+    inlineMedia: row?.inline_media ?? 0,
+  };
+}
+
+const MIGRATION_EXTENSIONS: Record<string, string> = {
+  png: "png",
+  jpeg: "jpg",
+  gif: "gif",
+  webp: "webp",
+  mp4: "mp4",
+  webm: "webm",
+  ogg: "ogg",
+  quicktime: "mov",
+  mpeg: "mp3",
+  wav: "wav",
+  aac: "aac",
+};
+
+let migrationRunning = false;
+
+/* Moves a small batch of old PostgreSQL data to B2. Returns what was moved. */
+async function migrateStorageBatch() {
+  let moved = 0;
+  let failed = 0;
+
+  const started = Date.now();
+  const hasTime = () => Date.now() - started < 20_000;
+
+  /* 1) files uploaded before B2 */
+  const files = await query<{
+    id: number;
+    room_id: number;
+    mime: string;
+    data: Buffer;
+  }>(
+    `
+    SELECT id, room_id, mime, data
+    FROM chat_files
+    WHERE object_key IS NULL AND data IS NOT NULL
+    ORDER BY id
+    LIMIT 10
+    `,
+  );
+
+  for (const file of files.rows) {
+    if (!hasTime()) break;
+
+    try {
+      const key = newObjectKey(`rooms/${file.room_id}`);
+
+      await storeObject(key, file.data, file.mime);
+
+      await query(
+        "UPDATE chat_files SET object_key=$1, data=NULL WHERE id=$2 AND object_key IS NULL",
+        [key, file.id],
+      );
+
+      moved += 1;
+    } catch (error) {
+      failed += 1;
+      console.error(`[storage] could not move file ${file.id}: ${errorMessage(error)}`);
+    }
+  }
+
+  /* 2) notification images */
+  const images = await query<{
+    id: number;
+    mime: string;
+    data: Buffer;
+  }>(
+    `
+    SELECT id, mime, data
+    FROM notification_images
+    WHERE object_key IS NULL AND data IS NOT NULL
+    ORDER BY id
+    LIMIT 10
+    `,
+  );
+
+  for (const image of images.rows) {
+    if (!hasTime()) break;
+
+    try {
+      const key = newObjectKey("notification-images");
+
+      await storeObject(key, image.data, image.mime);
+
+      await query(
+        "UPDATE notification_images SET object_key=$1, data=NULL WHERE id=$2 AND object_key IS NULL",
+        [key, image.id],
+      );
+
+      moved += 1;
+    } catch (error) {
+      failed += 1;
+      console.error(`[storage] could not move notification image ${image.id}: ${errorMessage(error)}`);
+    }
+  }
+
+  /* 3) avatars */
+  const avatars = await query<{
+    id: number;
+    avatar_mime: string;
+    avatar_data: Buffer;
+  }>(
+    `
+    SELECT id, avatar_mime, avatar_data
+    FROM users
+    WHERE avatar_key IS NULL AND avatar_data IS NOT NULL
+    ORDER BY id
+    LIMIT 10
+    `,
+  );
+
+  for (const avatar of avatars.rows) {
+    if (!hasTime()) break;
+
+    try {
+      const key = newObjectKey(`avatars/${avatar.id}`);
+
+      await storeObject(key, avatar.avatar_data, avatar.avatar_mime);
+
+      await query(
+        "UPDATE users SET avatar_key=$1, avatar_data=NULL WHERE id=$2 AND avatar_key IS NULL",
+        [key, avatar.id],
+      );
+
+      moved += 1;
+    } catch (error) {
+      failed += 1;
+      console.error(`[storage] could not move avatar of user ${avatar.id}: ${errorMessage(error)}`);
+    }
+  }
+
+  /* 4) media sent as inline base64 inside messages */
+  const messages = await query<{
+    id: number;
+    room_id: number;
+    user_id: number | null;
+    metadata: Record<string, unknown>;
+  }>(
+    `
+    SELECT id, room_id, user_id, metadata
+    FROM messages
+    WHERE
+      metadata->>'type' IN ('image', 'video', 'audio')
+      AND metadata->>'url' LIKE 'data:%'
+    ORDER BY id
+    LIMIT 10
+    `,
+  );
+
+  for (const message of messages.rows) {
+    if (!hasTime()) break;
+
+    try {
+      const kind = String(message.metadata.type);
+      const dataUrl = String(message.metadata.url ?? "");
+      const match = /^data:([^;,]+)[^,]*;base64,(.*)$/s.exec(dataUrl);
+
+      if (!match) {
+        throw new Error("not a base64 data URL");
+      }
+
+      const buffer = Buffer.from(match[2], "base64");
+      const declared = match[1].toLowerCase();
+
+      let mime = "application/octet-stream";
+
+      if (kind === "image") {
+        if (detectImageMime(buffer) === declared) {
+          mime = declared;
+        }
+      } else if (
+        declared.startsWith(`${kind}/`) &&
+        SAFE_INLINE_MIME.test(declared)
+      ) {
+        mime = declared;
+      }
+
+      const extension =
+        MIGRATION_EXTENSIONS[declared.split("/")[1] ?? ""] ?? "bin";
+
+      const givenName = sanitizeFileName(
+        String(message.metadata.name ?? ""),
+      );
+
+      const name =
+        message.metadata.name && givenName !== "file"
+          ? givenName
+          : `${kind}-${message.id}.${extension}`;
+
+      const key = newObjectKey(`rooms/${message.room_id}`);
+
+      await storeObject(key, buffer, mime);
+
+      const inserted = await query<{ id: number }>(
+        `
+        INSERT INTO chat_files
+          (room_id, user_id, name, mime, size, preview, data, object_key)
+        VALUES ($1, $2, $3, $4, $5, NULL, NULL, $6)
+        RETURNING id
+        `,
+        [message.room_id, message.user_id, name, mime, buffer.length, key],
+      );
+
+      const fileId = inserted.rows[0]?.id;
+      const matchesKind = mime.startsWith(`${kind}/`);
+
+      const metadata = matchesKind
+        ? {
+            type: kind,
+            fileId,
+            url: `/api/files/${fileId}?inline=1`,
+            name,
+            mime,
+            size: buffer.length,
+          }
+        : {
+            type: "file",
+            fileId,
+            name,
+            mime,
+            size: buffer.length,
+            preview: null,
+          };
+
+      await query(
+        "UPDATE messages SET metadata=$1::jsonb WHERE id=$2",
+        [JSON.stringify(metadata), message.id],
+      );
+
+      moved += 1;
+    } catch (error) {
+      failed += 1;
+      console.error(`[storage] could not move message media ${message.id}: ${errorMessage(error)}`);
+    }
+  }
+
+  return { moved, failed };
+}
+
+app.get(
+  "/api/admin/storage",
+  requireAuth,
+  requireAdmin,
+  adminLimiter,
+  async (_req, res) => {
+    res.json({
+      mode: storageMode,
+      provider: "Backblaze B2",
+      bucket: b2Configured ? b2Bucket : null,
+      endpoint: b2Configured ? b2Endpoint : null,
+      legacy: await legacyStorageCounts(),
+    });
+  },
+);
+
+app.post(
+  "/api/admin/storage/migrate",
+  requireAuth,
+  requireAdmin,
+  requireCsrf,
+  adminLimiter,
+  async (_req, res) => {
+    if (!b2Configured) {
+      return res.status(503).json({
+        error: "Backblaze B2 is not configured.",
+      });
+    }
+
+    if (migrationRunning) {
+      return res.status(409).json({
+        error: "A migration is already running.",
+      });
+    }
+
+    migrationRunning = true;
+
+    try {
+      const outcome = await migrateStorageBatch();
+
+      res.json({
+        ...outcome,
+        legacy: await legacyStorageCounts(),
+      });
+    } finally {
+      migrationRunning = false;
+    }
+  },
+);
+
+/* -------------------------------------------------------------------------- */
 /* Admin notifications (text + optional image) and image delivery             */
 /* -------------------------------------------------------------------------- */
 
@@ -3290,18 +3950,42 @@ app.put(
       });
     }
 
+    if (!requireStorage(res)) {
+      return;
+    }
+
     await cleanupOrphanNotificationImages();
+
+    let objectKey: string | null = null;
+
+    if (storageMode === "b2") {
+      objectKey = newObjectKey("notification-images");
+
+      try {
+        await storeObject(objectKey, body, mime);
+      } catch (error) {
+        console.error(`[storage] notification image upload failed: ${errorMessage(error)}`);
+
+        return res.status(502).json({
+          error: "Could not save the image to storage. Try again.",
+        });
+      }
+    }
 
     const result = await query<{
       id: number;
     }>(
       `
-      INSERT INTO notification_images (mime, data)
-      VALUES ($1, $2)
+      INSERT INTO notification_images (mime, data, object_key)
+      VALUES ($1, $2, $3)
       RETURNING id
       `,
-      [mime, body],
-    );
+      [mime, objectKey ? null : body, objectKey],
+    ).catch((error: unknown) => {
+      void removeObject(objectKey);
+
+      throw error;
+    });
 
     const imageId = result.rows[0]?.id;
 
@@ -3441,10 +4125,11 @@ app.get(
 
     const result = await query<{
       mime: string;
-      data: Buffer;
+      data: Buffer | null;
+      object_key: string | null;
     }>(
       `
-      SELECT i.mime, i.data
+      SELECT i.mime, i.data, i.object_key
       FROM notification_images i
       WHERE
         i.id = $1
@@ -3474,6 +4159,12 @@ app.get(
       "Cache-Control",
       "private, max-age=86400, immutable",
     );
+
+    if (image.object_key) {
+      res.setHeader("Content-Type", image.mime);
+
+      return sendStoredObject(req, res, image.object_key);
+    }
 
     res.type(image.mime).send(image.data);
   },
@@ -4036,11 +4727,15 @@ app.delete(
       text: `#${room.name} was deleted by its admin.`,
     });
 
+    const storedKeys = await roomObjectKeys(room.id);
+
     await query("DELETE FROM messages WHERE room_id=$1", [room.id]);
     await query("DELETE FROM reports WHERE room_id=$1", [room.id]);
     await query("DELETE FROM room_bans WHERE room_id=$1", [room.id]);
     await query("DELETE FROM room_members WHERE room_id=$1", [room.id]);
     await query("DELETE FROM rooms WHERE id=$1", [room.id]);
+
+    void removeObjects(storedKeys);
 
     const clients = clientsByRoom.get(room.name);
 
@@ -4064,7 +4759,46 @@ app.delete(
 /* Chat files (upload / preview / download) and meeting configuration        */
 /* -------------------------------------------------------------------------- */
 
-const CHAT_FILE_MAX_BYTES = 10 * 1024 * 1024;
+const CHAT_FILE_MAX_BYTES = 25 * 1024 * 1024;
+
+/* Uploaded but never sent in a message (older than 1 hour): delete them. */
+let lastChatFileCleanup = 0;
+
+async function cleanupOrphanChatFiles() {
+  if (Date.now() - lastChatFileCleanup < 10 * 60 * 1000) {
+    return;
+  }
+
+  lastChatFileCleanup = Date.now();
+
+  try {
+    const result = await query<{ object_key: string | null }>(
+      `
+      DELETE FROM chat_files f
+      WHERE
+        f.created_at < NOW() - INTERVAL '1 hour'
+        AND NOT EXISTS (
+          SELECT 1 FROM messages m
+          WHERE m.metadata->>'fileId' = f.id::text
+        )
+      RETURNING f.object_key
+      `,
+    );
+
+    await removeObjects(result.rows.map((row) => row.object_key));
+  } catch (error) {
+    console.warn(`[storage] orphan cleanup failed: ${errorMessage(error)}`);
+  }
+}
+
+async function roomObjectKeys(roomId: number): Promise<string[]> {
+  const result = await query<{ object_key: string }>(
+    "SELECT object_key FROM chat_files WHERE room_id=$1 AND object_key IS NOT NULL",
+    [roomId],
+  );
+
+  return result.rows.map((row) => row.object_key);
+}
 
 const chatFileLimiter = rateLimit({
   windowMs: 60 * 1000,
@@ -4093,7 +4827,7 @@ function parseChatFileBody(
       return res.status(status).json({
         error:
           status === 413
-            ? "File is too large (max 10 MB)."
+            ? "File is too large (max 25 MB)."
             : "Invalid file upload.",
       });
     }
@@ -4193,13 +4927,33 @@ app.put(
       }
     }
 
+    if (!requireStorage(res)) {
+      return;
+    }
+
+    let objectKey: string | null = null;
+
+    if (storageMode === "b2") {
+      objectKey = newObjectKey(`rooms/${roomId}`);
+
+      try {
+        await storeObject(objectKey, body, mime);
+      } catch (error) {
+        console.error(`[storage] upload failed: ${errorMessage(error)}`);
+
+        return res.status(502).json({
+          error: "Could not save the file to storage. Try again.",
+        });
+      }
+    }
+
     const result = await query<{
       id: number;
     }>(
       `
       INSERT INTO chat_files
-        (room_id, user_id, name, mime, size, preview, data)
-      VALUES ($1, $2, $3, $4, $5, $6, $7)
+        (room_id, user_id, name, mime, size, preview, data, object_key)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
       RETURNING id
       `,
       [
@@ -4209,9 +4963,16 @@ app.put(
         mime,
         body.length,
         preview,
-        body,
+        objectKey ? null : body,
+        objectKey,
       ],
-    );
+    ).catch((error: unknown) => {
+      void removeObject(objectKey);
+
+      throw error;
+    });
+
+    void cleanupOrphanChatFiles();
 
     res.status(201).json({
       fileId: result.rows[0]?.id,
@@ -4238,10 +4999,12 @@ app.get(
     const result = await query<{
       name: string;
       mime: string;
-      data: Buffer;
+      size: number;
+      data: Buffer | null;
+      object_key: string | null;
     }>(
       `
-      SELECT f.name, f.mime, f.data
+      SELECT f.name, f.mime, f.size, f.data, f.object_key
       FROM chat_files f
       JOIN room_members m
         ON m.room_id = f.room_id AND m.user_id = $2
@@ -4282,6 +5045,18 @@ app.get(
     );
     res.setHeader("Accept-Ranges", "bytes");
     res.setHeader("Cache-Control", "private, max-age=3600");
+
+    /* Stored in Backblaze B2: stream it from the bucket. */
+    if (file.object_key) {
+      return sendStoredObject(req, res, file.object_key, file.size);
+    }
+
+    /* Older files that are still stored in PostgreSQL. */
+    if (!file.data) {
+      return res.status(404).json({
+        error: "File not found.",
+      });
+    }
 
     const total = file.data.length;
     const range = /^bytes=(\d*)-(\d*)$/.exec(
@@ -5262,6 +6037,112 @@ wss.on(
                 size: file.size,
                 preview: file.preview,
               };
+            } else if (
+              metadataKind === "image" ||
+              metadataKind === "video" ||
+              metadataKind === "audio"
+            ) {
+              /*
+               * Images, videos and voice messages must be uploaded first (they
+               * live in Backblaze B2). Inline base64 media is no longer accepted.
+               */
+              const mediaId = Number(safeMetadata.fileId);
+
+              const mediaRow = Number.isInteger(mediaId) && mediaId > 0
+                ? await query<{
+                    name: string;
+                    mime: string;
+                    size: number;
+                    preview: string | null;
+                  }>(
+                    `
+                    SELECT f.name, f.mime, f.size, f.preview
+                    FROM chat_files f
+                    JOIN rooms r ON r.id = f.room_id
+                    WHERE f.id = $1 AND r.name = $2 AND f.user_id = $3
+                    `,
+                    [mediaId, ws.room, ws.userId],
+                  )
+                : null;
+
+              const media = mediaRow?.rows[0];
+
+              if (!media) {
+                sendJson(ws, {
+                  type: "error",
+                  error: "Upload the media first, then send it.",
+                });
+
+                return;
+              }
+
+              const matchesKind =
+                media.mime.startsWith(`${metadataKind}/`) &&
+                SAFE_INLINE_MIME.test(media.mime);
+
+              safeMetadata = matchesKind
+                ? {
+                    type: metadataKind,
+                    fileId: mediaId,
+                    url: `/api/files/${mediaId}?inline=1`,
+                    name: media.name,
+                    mime: media.mime,
+                    size: media.size,
+                  }
+                : {
+                    type: "file",
+                    fileId: mediaId,
+                    name: media.name,
+                    mime: media.mime,
+                    size: media.size,
+                    preview: media.preview,
+                  };
+            } else if (metadataKind === "gif") {
+              /* GIFs stay on GIPHY: only https GIPHY addresses are accepted. */
+              const gifUrl =
+                typeof safeMetadata.url === "string"
+                  ? safeMetadata.url
+                  : "";
+
+              let gifOk = false;
+
+              try {
+                const parsedGif = new URL(gifUrl);
+
+                gifOk =
+                  parsedGif.protocol === "https:" &&
+                  (parsedGif.hostname === "giphy.com" ||
+                    parsedGif.hostname.endsWith(".giphy.com"));
+              } catch (_) {
+                gifOk = false;
+              }
+
+              if (!gifOk) {
+                sendJson(ws, {
+                  type: "error",
+                  error: "Invalid GIF.",
+                });
+
+                return;
+              }
+
+              safeMetadata = {
+                type: "gif",
+                url: gifUrl,
+                name: String(safeMetadata.name ?? "").slice(0, 80),
+              };
+            } else {
+              /* Unknown attachment kinds are dropped (they could hide large data). */
+              safeMetadata = {};
+            }
+
+            if (!text && Object.keys(safeMetadata).length === 0) {
+              sendJson(ws, {
+                type: "error",
+                error: "Message cannot be blank.",
+              });
+
+              return;
             }
 
             const result =
@@ -5543,6 +6424,8 @@ async function start() {
       console.log(
         `SY Chat Web v1.0.0 listening on 0.0.0.0:${PORT} (${isProd ? "production" : "development"})`,
       );
+
+      void checkStorage();
     },
   );
 }
