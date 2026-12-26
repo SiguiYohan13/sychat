@@ -18,6 +18,9 @@ import { join } from "node:path";
 import { pipeline, type Readable } from "node:stream";
 import { z } from "zod";
 
+import { createPush } from "./push";
+import { registerTranslate } from "./translate";
+
 const isProd = process.env.NODE_ENV === "production";
 /* Render sets PORT (default 10000). Locally we fall back to 3000. */
 const PORT = Number(process.env.PORT) || 3000;
@@ -397,6 +400,12 @@ async function checkStorage() {
     return;
   }
 
+  if (/^[0-9a-f]{12}$/i.test(b2KeyId)) {
+    console.error(
+      "[storage] B2_KEY_ID looks like the Master Application Key, which the S3 API refuses. Create a new application key limited to this bucket.",
+    );
+  }
+
   try {
     const { sdk, client } = await b2();
 
@@ -705,6 +714,16 @@ async function getUserBan(
   return date.toISOString();
 }
 
+const push = createPush({
+  app,
+  query,
+  requireAuth,
+  requireCsrf,
+  hostname: publicHostname,
+});
+
+registerTranslate(app, requireCsrf);
+
 async function notifyUser(
   userId: number,
   text: string,
@@ -723,6 +742,12 @@ async function notifyUser(
          id,text,created_at`,
       [userId, text],
     );
+
+  void push.toUser(userId, {
+    title: "SY Chat",
+    body: text,
+    tag: `notice-${result.rows[0]?.id}`,
+  });
 
   return result.rows[0] ?? null;
 }
@@ -4097,6 +4122,7 @@ app.post(
     }
 
     for (const row of inserted.rows) {
+      void push.toUser(row.user_id, { title: "SY Chat", body: parsed.data.text });
       broadcastUser(row.user_id, {
         type: "notification",
         text,
@@ -4853,6 +4879,90 @@ function sanitizeFileName(raw: string): string {
   return (cleaned || "file").slice(0, 120);
 }
 
+const GIF_MAX_BYTES = 15 * 1024 * 1024;
+
+/* Downloads a GIPHY GIF and keeps our own copy, like any other chat file. */
+async function storeGif(
+  gifUrl: string,
+  title: string,
+  room: string,
+  userId: number,
+): Promise<Record<string, unknown> | null> {
+  if (storageMode === "unavailable") {
+    return null;
+  }
+
+  let objectKey: string | null = null;
+
+  try {
+    const response = await fetch(gifUrl, {
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+    });
+
+    if (
+      !response.ok ||
+      !response.body ||
+      Number(response.headers.get("content-length") ?? 0) > GIF_MAX_BYTES
+    ) {
+      return null;
+    }
+
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+
+    for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+      size += chunk.length;
+      if (size > GIF_MAX_BYTES) return null;
+      chunks.push(chunk);
+    }
+
+    const body = Buffer.concat(chunks);
+    const mime = detectImageMime(body);
+
+    if (mime !== "image/gif" && mime !== "image/webp") {
+      return null;
+    }
+
+    const roomRow = await query<{ id: number }>(
+      "SELECT id FROM rooms WHERE name=$1",
+      [room],
+    );
+    const roomId = roomRow.rows[0]?.id;
+
+    if (!roomId) return null;
+
+    if (storageMode === "b2") {
+      objectKey = newObjectKey(`rooms/${roomId}`);
+      await storeObject(objectKey, body, mime);
+    }
+
+    const name = `${sanitizeFileName(title || "giphy").slice(0, 100)}.${mime.split("/")[1]}`;
+    const result = await query<{ id: number }>(
+      `INSERT INTO chat_files
+         (room_id, user_id, name, mime, size, preview, data, object_key)
+       VALUES ($1,$2,$3,$4,$5,NULL,$6,$7)
+       RETURNING id`,
+      [roomId, userId, name, mime, body.length, objectKey ? null : body, objectKey],
+    );
+    const fileId = result.rows[0]!.id;
+
+    return {
+      type: "gif",
+      fileId,
+      url: `/api/files/${fileId}?inline=1`,
+      name,
+      mime,
+      size: body.length,
+    };
+  } catch (error) {
+    void removeObject(objectKey);
+    console.warn(`[storage] GIF copy failed: ${errorMessage(error)}`);
+
+    return null;
+  }
+}
+
 app.put(
   "/api/rooms/:name/files",
   requireAuth,
@@ -5154,6 +5264,8 @@ async function loadMeetingRoom(
   return parsed.data;
 }
 
+const meetingAnnounced = new Map<string, number>();
+
 const meetingStatusCache = new Map<
   string,
   { at: number; participants: string[] }
@@ -5291,7 +5403,23 @@ app.post(
       });
     }
 
+    /* Nobody in the call yet: this user is starting the meeting. */
     meetingStatusCache.delete(room);
+    const alreadyIn = await meetingParticipants(room);
+    meetingStatusCache.delete(room);
+
+    if (
+      alreadyIn.length === 0 &&
+      Date.now() - (meetingAnnounced.get(room) ?? 0) > 2 * 60 * 1000
+    ) {
+      meetingAnnounced.set(room, Date.now());
+      void push.toRoom(room, [req.session.userId!], {
+        title: `📹 Meeting in #${room}`,
+        body: `${username} started a meeting.`,
+        tag: `meeting-${room}`,
+        url: `/?room=${encodeURIComponent(room)}`,
+      });
+    }
 
     broadcast(room, {
       type: "meeting_changed",
@@ -5365,6 +5493,7 @@ type ChatWebSocket =
     userId?: number;
     username?: string;
     room?: string;
+    visible?: boolean;
   };
 
 const clientsByRoom =
@@ -5706,6 +5835,12 @@ wss.on(
               to?: number;
               data?: unknown;
             };
+
+          /* The page tells whether the user is looking at it. */
+          if (payload.type === "visibility") {
+            ws.visible = (payload as { visible?: unknown }).visible === true;
+            return;
+          }
 
           /* ---------------------------------------------------------------- */
           /* JOIN                                                             */
@@ -6098,7 +6233,7 @@ wss.on(
                     preview: media.preview,
                   };
             } else if (metadataKind === "gif") {
-              /* GIFs stay on GIPHY: only https GIPHY addresses are accepted. */
+              /* Only https GIPHY addresses are accepted; the GIF is then copied to B2. */
               const gifUrl =
                 typeof safeMetadata.url === "string"
                   ? safeMetadata.url
@@ -6131,6 +6266,26 @@ wss.on(
                 url: gifUrl,
                 name: String(safeMetadata.name ?? "").slice(0, 80),
               };
+
+              if (process.env.STORE_GIFS_IN_B2 !== "false") {
+                const stored = await storeGif(
+                  gifUrl,
+                  String(safeMetadata.name ?? ""),
+                  ws.room,
+                  ws.userId,
+                );
+
+                if (!stored) {
+                  sendJson(ws, {
+                    type: "error",
+                    error: "Could not save this GIF. Try again.",
+                  });
+
+                  return;
+                }
+
+                safeMetadata = stored;
+              }
             } else {
               /* Unknown attachment kinds are dropped (they could hide large data). */
               safeMetadata = {};
@@ -6217,6 +6372,19 @@ wss.on(
 
               return;
             }
+
+            /* Device notification, except for people looking at this room. */
+            const watching = [...(clientsByRoom.get(ws.room) ?? [])]
+              .filter((client) => client.visible && client.userId)
+              .map((client) => client.userId!);
+            const kind = String(safeMetadata.type ?? "attachment");
+
+            void push.toRoom(ws.room, [ws.userId, ...watching], {
+              title: `${message.username} in #${ws.room}`,
+              body: text || `Sent: ${kind}`,
+              tag: `room-${ws.room}`,
+              url: `/?room=${encodeURIComponent(ws.room)}`,
+            });
 
             const payloadOut = {
               type:
@@ -6405,6 +6573,11 @@ process.on("SIGINT", () => shutdown("SIGINT"));
 
 async function start() {
   await ensureDatabaseSchema();
+
+  await push.init(async (userId, text) => {
+    await notifyUser(userId, text);
+    broadcastUser(userId, { type: "notification", text });
+  });
 
   await pool.query(
     "SELECT 1",

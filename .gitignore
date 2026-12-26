@@ -8,3 +8,4 @@ api_key.txt
 __pycache__/
 anna.png
 data_backup.sql
+dist/

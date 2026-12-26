@@ -25,3 +25,27 @@ Hosted at [sychat.onrender.com](https://sychat.onrender.com).
 ---
 
 © 2026 Sigui Yohan
+
+## Deploying on Render
+
+**Build command**
+
+```
+npm ci --include=dev && npm audit fix --include=dev && npm audit --audit-level=high && npm audit signatures && npm run typecheck && npm run build && npm prune --omit=dev
+```
+
+**Start command:** `npm start`
+
+**Environment variables** (Render > your service > Environment)
+
+| Name | Value |
+|---|---|
+| `B2_BUCKET` | `sychat-bucket` |
+| `B2_ENDPOINT` | `s3.us-west-004.backblazeb2.com` |
+| `B2_KEY_ID` | keyID of a **new, non-master** application key limited to the bucket |
+| `B2_APPLICATION_KEY` | the secret of that key |
+| `DEEPL_API_KEY` | DeepL API key (the translator stays hidden without it) |
+| `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` | optional: created and stored in the database when absent |
+| `STORE_GIFS_IN_B2` | optional: `false` keeps GIFs on GIPHY |
+
+Never commit keys to the repository.

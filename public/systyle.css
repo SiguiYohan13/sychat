@@ -1648,3 +1648,31 @@ body:has(#attach-modal:not(.hidden), #meeting-modal:not(.hidden)) .upload-wrappe
 .meeting-tile.meeting-speaking {
     box-shadow: 0 0 0 3px #facc15, 0 0 18px rgba(234, 179, 8, .65), 0 0 26px rgba(239, 68, 68, .35);
 }
+
+/* "SY Chat" is never translated and cannot be selected */
+.brand { white-space: nowrap; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+
+/* Show / hide password (44px touch target on phones, tablets and laptops) */
+.pw-wrap { position: relative; width: 100%; }
+.pw-wrap > input { width: 100%; box-sizing: border-box; padding-right: 3rem; font-size: 16px; }
+.pw-wrap > input::-ms-reveal { display: none; }
+.pw-toggle { position: absolute; top: 0; right: 0; bottom: 0; width: 44px; display: flex; align-items: center; justify-content: center; background: none; border: 0; cursor: pointer; font-size: 1.05rem; touch-action: manipulation; }
+
+.sy-menu-button, #dropdown-menu .sy-lang { width: 100%; text-align: left; background: none; border: 0; color: #e2e8f0; font-size: .75rem; padding: .5rem .625rem; border-radius: .5rem; cursor: pointer; }
+.sy-menu-button:hover { background: rgba(51, 65, 85, .6); }
+.sy-lang option { background: #1e293b; }
+#login-form > .sy-lang, #create-form > .sy-lang { display: block; margin: 1rem auto 0; background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-radius: .5rem; padding: .4rem .6rem; }
+
+.sy-banner, .sy-note { position: fixed; left: 50%; transform: translateX(-50%); z-index: 70; width: min(92vw, 30rem); box-sizing: border-box; background: #1e293b; color: #f1f5f9; border: 1px solid #3b82f6; border-radius: .75rem; padding: .75rem 1rem; font-size: .85rem; box-shadow: 0 10px 30px rgba(0, 0, 0, .5); }
+.sy-banner { top: calc(4rem + env(safe-area-inset-top)); display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; justify-content: flex-end; }
+.sy-banner span { flex: 1 1 14rem; }
+.sy-banner button { min-height: 40px; padding: .35rem .9rem; border-radius: .5rem; border: 0; cursor: pointer; }
+.sy-banner-yes { background: #4f46e5; color: #fff; }
+.sy-banner-no { background: #334155; color: #e2e8f0; }
+.sy-note { bottom: calc(6rem + env(safe-area-inset-bottom)); }
+
+#chat-messages img:not(.avatar-ring img), img.notif-image { cursor: zoom-in; }
+.sy-viewer { position: fixed; inset: 0; z-index: 80; background: rgba(0, 0, 0, .92); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1rem; padding: 1rem; }
+.sy-viewer-image { max-width: 100%; max-height: 80vh; object-fit: contain; }
+.sy-viewer-bar { display: flex; gap: .75rem; }
+.sy-viewer-button { min-height: 44px; padding: .5rem 1.25rem; border-radius: .5rem; border: 1px solid #facc15; background: #1e293b; color: #f1f5f9; cursor: pointer; }

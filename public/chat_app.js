@@ -656,6 +656,7 @@
         hide($("auth-modal"));
         document.body.classList.add("logged-in");
         renderUserHeader();
+        window.syExtras?.onLogin();
 
         clearInterval(state.banTimer);
         state.banTimer = setInterval(checkSession, 30000);
@@ -774,6 +775,8 @@
     }
 
     async function logout(message) {
+        if (!message) await window.syExtras?.onLogout();
+
         try {
             await post("/api/auth/logout", {});
         } catch (_) {
@@ -958,6 +961,7 @@
 
         socket.addEventListener("open", () => {
             socket.send(JSON.stringify({ type: "join", room }));
+            sendVisibility();
         });
 
         socket.addEventListener("message", (event) => handleSocketMessage(event.data));
@@ -973,6 +977,15 @@
 
         socket.addEventListener("error", () => { /* close handler does the work */ });
     }
+
+    /* The server skips device notifications for the room you are looking at. */
+    function sendVisibility() {
+        const socket = state.socket;
+        if (socket?.readyState !== WebSocket.OPEN) return;
+        socket.send(JSON.stringify({ type: "visibility", visible: document.visibilityState === "visible" }));
+    }
+
+    document.addEventListener("visibilitychange", sendVisibility);
 
     function scheduleReconnect() {
         if (!state.room || !state.user) return;
@@ -1173,7 +1186,7 @@
         const type = metadata?.type;
         const url = String(metadata?.url || "");
 
-        if (["image", "video", "audio"].includes(type) && FILE_URL_RE.test(url)) {
+        if (["image", "video", "audio", "gif"].includes(type) && FILE_URL_RE.test(url)) {
             /* Stored in Backblaze: the server sends it as a download (no ?inline). */
             const ext = MEDIA_EXTENSIONS[String(metadata.mime || "").split("/")[1] || ""] || "bin";
             const given = String(metadata.name || "").trim();
@@ -1182,6 +1195,11 @@
                 href: url.replace("?inline=1", ""),
                 name: given || `${type}-${messageId ?? Date.now()}.${ext}`
             };
+        }
+
+        /* GIF messages sent before the copy to Backblaze */
+        if (type === "gif" && isGiphyUrl(url)) {
+            return { remote: url, name: `gif-${messageId ?? Date.now()}.gif` };
         }
 
         const valid =
@@ -1293,7 +1311,7 @@
         if (type === "file") return buildFileCard(metadata);
         if (type === "link") return buildLinkButton(metadata);
 
-        if ((type === "gif" && isGiphyUrl(url)) || (type === "image" && (FILE_URL_RE.test(url) || IMAGE_DATA_RE.test(url)))) {
+        if ((type === "gif" && (isGiphyUrl(url) || FILE_URL_RE.test(url))) || (type === "image" && (FILE_URL_RE.test(url) || IMAGE_DATA_RE.test(url)))) {
             const img = el("img", "rounded-lg object-contain");
             img.src = url;
             img.alt = type === "gif" ? "GIF" : String(metadata.name || "image");
@@ -1361,7 +1379,7 @@
             if (!own) {
                 sender.append(
                     makeAvatar(username, 22, undefined, isAdminMessage),
-                    el("span", "text-xs font-semibold text-indigo-300", username)
+                    Object.assign(el("span", "text-xs font-semibold text-indigo-300 notranslate", username), { translate: false })
                 );
             }
 
@@ -1375,7 +1393,7 @@
         if (isAudio) {
             column.appendChild(media);
             if (text) {
-                const caption = el("div", "text-sm text-slate-200 whitespace-pre-wrap mt-1", text);
+                const caption = el("div", "msg-text text-sm text-slate-200 whitespace-pre-wrap mt-1", text);
                 caption.style.overflowWrap = "anywhere";
                 column.appendChild(caption);
             }
@@ -1395,7 +1413,7 @@
             }
 
             if (text) {
-                const body = el("div", `text-sm whitespace-pre-wrap${media ? " mt-2" : ""}`, text);
+                const body = el("div", `msg-text text-sm whitespace-pre-wrap${media ? " mt-2" : ""}`, text);
                 body.style.overflowWrap = "anywhere";
                 bubble.appendChild(body);
             } else if (!media && metadata?.type) {
@@ -1416,7 +1434,12 @@
             download.type = "button";
             download.title = "Download";
             on(download, "click", () => {
-                if (downloadInfo.href) {
+                if (downloadInfo.remote) {
+                    fetch(downloadInfo.remote)
+                        .then((response) => response.blob())
+                        .then((blob) => downloadBlob(blob, downloadInfo.name))
+                        .catch(() => toast("Could not download this file."));
+                } else if (downloadInfo.href) {
                     const link = document.createElement("a");
                     link.href = downloadInfo.href;
                     link.download = downloadInfo.name;

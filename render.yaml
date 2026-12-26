@@ -5,7 +5,7 @@ services:
     runtime: node
     plan: free
     region: frankfurt
-    buildCommand: npm install && npm run build
+    buildCommand: npm ci --include=dev && npm audit fix --include=dev && npm audit --audit-level=high && npm audit signatures && npm run typecheck && npm run build && npm prune --omit=dev
     startCommand: npm start
     healthCheckPath: /healthz
     envVars:
@@ -24,6 +24,18 @@ services:
       - key: ADMIN_USERNAME
         sync: false
       - key: GIPHY_API_KEY
+        sync: false
+      # Backblaze B2 (private bucket). Use a NON-master application key.
+      - key: B2_BUCKET
+        value: sychat-bucket
+      - key: B2_ENDPOINT
+        value: s3.us-west-004.backblazeb2.com
+      - key: B2_KEY_ID
+        sync: false
+      - key: B2_APPLICATION_KEY
+        sync: false
+      # Automatic translator (DeepL API key)
+      - key: DEEPL_API_KEY
         sync: false
       - key: LIVEKIT_URL
         sync: false
