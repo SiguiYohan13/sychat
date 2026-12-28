@@ -1766,6 +1766,42 @@
         }
     }
 
+    /* Draws the camera like a mirror, so saved pictures match the preview. */
+    function drawMirrored(canvas, video) {
+        const context = canvas.getContext("2d");
+        context.setTransform(-1, 0, 0, 1, canvas.width, 0);
+        context.drawImage(video, 0, 0, canvas.width, canvas.height);
+        context.setTransform(1, 0, 0, 1, 0, 0);
+    }
+
+    /* The stream to record: mirrored video plus the microphone. */
+    function mirroredStream(video, source) {
+        const canvas = document.createElement("canvas");
+        if (!video?.videoWidth || !canvas.captureStream) return { stream: source, stop() {} };
+
+        const scale = Math.min(1, 1280 / video.videoWidth);
+        canvas.width = Math.round(video.videoWidth * scale);
+        canvas.height = Math.round(video.videoHeight * scale);
+
+        let frame = 0;
+        const draw = () => {
+            drawMirrored(canvas, video);
+            frame = requestAnimationFrame(draw);
+        };
+        draw();
+
+        const output = canvas.captureStream(30);
+        source.getAudioTracks().forEach((track) => output.addTrack(track));
+
+        return {
+            stream: output,
+            stop() {
+                cancelAnimationFrame(frame);
+                output.getVideoTracks().forEach((track) => track.stop());
+            }
+        };
+    }
+
     async function takePhoto() {
         const preview = $("camera-preview");
         const canvas = $("camera-canvas");
@@ -1777,7 +1813,11 @@
 
         if (state.cameraPurpose === "avatar") {
             try {
-                await uploadAvatarBlob(await squareAvatarBlob(preview));
+                const mirrored = document.createElement("canvas");
+                mirrored.width = preview.videoWidth;
+                mirrored.height = preview.videoHeight;
+                drawMirrored(mirrored, preview);
+                await uploadAvatarBlob(await squareAvatarBlob(mirrored));
                 closeCamera();
             } catch (error) {
                 toast(error.message || "Could not update the avatar.");
@@ -1788,7 +1828,7 @@
         const scale = Math.min(1, 1280 / preview.videoWidth);
         canvas.width = Math.round(preview.videoWidth * scale);
         canvas.height = Math.round(preview.videoHeight * scale);
-        canvas.getContext("2d").drawImage(preview, 0, 0, canvas.width, canvas.height);
+        drawMirrored(canvas, preview);
 
         const blob = await canvasToBlob(canvas, "image/jpeg", 0.8);
 
@@ -1822,8 +1862,10 @@
         ]);
         const baseType = (mimeType || "video/webm").split(";")[0];
 
+        const mirrored = mirroredStream($("camera-preview"), state.cameraStream);
+
         const recorder = new MediaRecorder(
-            state.cameraStream,
+            mirrored.stream,
             mimeType ? { mimeType, videoBitsPerSecond: 800000 } : { videoBitsPerSecond: 800000 }
         );
 
@@ -1836,6 +1878,7 @@
         });
 
         recorder.addEventListener("stop", async () => {
+            mirrored.stop();
             clearInterval(state.cameraTimer);
             hide($("camera-recording-status"));
 

@@ -8,7 +8,8 @@ import type { Express, Request, Response, NextFunction, RequestHandler } from "e
 import rateLimit from "express-rate-limit";
 import { z } from "zod";
 
-const BRAND = /SY[ -]?Chat/gi;
+/* Names that are never translated. */
+const BRAND = /SY[ -]?Chat|Sigui Yohan/gi;
 
 const LANGUAGES = ["en", "fr", "es", "de", "it", "pt", "nl", "pl", "ru", "uk", "tr", "ar", "zh", "ja", "ko"] as const;
 

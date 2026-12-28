@@ -1584,6 +1584,10 @@ body:has(#attach-modal:not(.hidden), #meeting-modal:not(.hidden)) .upload-wrappe
 
 .meeting-tile video { display: block; width: 100%; height: 100%; object-fit: cover; background: #000; }
 
+/* Your own camera behaves like a mirror (not your screen share, not other people) */
+#camera-preview,
+.meeting-tile-local:not(.meeting-tile-sharing) video { transform: scaleX(-1); }
+
 .meeting-name,
 .meeting-status {
     position: absolute;
@@ -1650,6 +1654,7 @@ body:has(#attach-modal:not(.hidden), #meeting-modal:not(.hidden)) .upload-wrappe
 }
 
 /* "SY Chat" is never translated and cannot be selected */
+#header-title-text { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 .brand { white-space: nowrap; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 
 /* Show / hide password (44px touch target on phones, tablets and laptops) */
