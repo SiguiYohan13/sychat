@@ -390,18 +390,17 @@
         canvas.width = AVATAR_SIZE;
         canvas.height = AVATAR_SIZE;
 
-        canvas.getContext("2d").drawImage(
+        const context = canvas.getContext("2d");
+        /* JPG has no transparency: use a white background. */
+        context.fillStyle = "#ffffff";
+        context.fillRect(0, 0, AVATAR_SIZE, AVATAR_SIZE);
+        context.drawImage(
             source,
             (width - side) / 2, (height - side) / 2, side, side,
             0, 0, AVATAR_SIZE, AVATAR_SIZE
         );
 
-        let blob = await canvasToBlob(canvas, "image/webp", 0.85);
-        if (!blob || blob.type !== "image/webp") {
-            blob = await canvasToBlob(canvas, "image/jpeg", 0.88);
-        }
-
-        return blob;
+        return canvasToBlob(canvas, "image/jpeg", 0.88);
     }
 
     async function uploadAvatarBlob(blob) {
@@ -430,15 +429,6 @@
         try {
             if (!/^image\/(png|jpe?g|gif|webp)$/i.test(file.type)) {
                 throw new Error("Use a PNG, JPEG, WebP or GIF image.");
-            }
-
-            if (file.type === "image/gif") {
-                /* Keep animation: send the GIF as is. */
-                if (file.size > AVATAR_MAX_BYTES) {
-                    throw new Error("GIF is too large (max 512 KB).");
-                }
-                await uploadAvatarBlob(file);
-                return;
             }
 
             const source = await loadImageSource(file);
@@ -3314,7 +3304,7 @@
             if (!meeting.joining) return; /* cancelled while waiting */
 
             const { Room } = meetingLib();
-            const lk = new Room({ adaptiveStream: true, dynacast: true });
+            const lk = new Room({ adaptiveStream: true, dynacast: true, audioCaptureDefaults: micOptions() });
 
             meeting.room = lk;
             wireLivekitRoom(lk);
@@ -3337,6 +3327,7 @@
 
             try { await lk.localParticipant.setMicrophoneEnabled(true); } catch (_) { missing.push("microphone"); }
             try { await lk.localParticipant.setCameraEnabled(true); } catch (_) { missing.push("camera"); }
+            try { await applyNoise(); } catch (_) {}
             try { await lk.startAudio(); } catch (_) {}
 
             syncLocalControls();
@@ -3386,11 +3377,73 @@
 
         try {
             await local.setMicrophoneEnabled(!local.isMicrophoneEnabled);
+            await applyNoise();
         } catch (_) {
             toast("Could not use the microphone.");
         }
 
         syncLocalControls();
+    }
+
+    /* ---- Noise suppression ---- */
+
+    let noiseFilter = true;
+    try { noiseFilter = localStorage.getItem("sy_noise") !== "off"; } catch (_) {}
+    let noiseBusy = false;
+
+    function micOptions() {
+        return {
+            noiseSuppression: noiseFilter,
+            voiceIsolation: noiseFilter,
+            echoCancellation: true,
+            autoGainControl: true
+        };
+    }
+
+    function syncNoiseButton() {
+        const button = $("meeting-noise-btn");
+        if (!button) return;
+
+        button.classList.toggle("on", noiseFilter);
+        button.setAttribute("aria-pressed", String(noiseFilter));
+        button.querySelector(".meeting-ctl-label").textContent = noiseFilter ? "Noise filter on" : "Noise filter off";
+    }
+
+    /* Reopens the microphone when it does not match the button. */
+    async function applyNoise() {
+        const lk = state.meeting.room;
+        if (!lk) return;
+
+        lk.options.audioCaptureDefaults = micOptions();
+
+        const track = [...lk.localParticipant.audioTrackPublications.values()]
+            .find((publication) => publication.source === "microphone")?.track;
+        const current = track?.mediaStreamTrack.getSettings().noiseSuppression;
+        if (current !== undefined && current !== noiseFilter) await track.restartTrack(micOptions());
+    }
+
+    async function toggleNoise() {
+        if (noiseBusy) return;
+
+        if (!navigator.mediaDevices?.getSupportedConstraints?.().noiseSuppression) {
+            toast("This browser does not let you change noise suppression.");
+            return;
+        }
+
+        noiseBusy = true;
+        noiseFilter = !noiseFilter;
+
+        try {
+            await applyNoise();
+            try { localStorage.setItem("sy_noise", noiseFilter ? "on" : "off"); } catch (_) {}
+        } catch (_) {
+            noiseFilter = !noiseFilter;
+            toast("Could not change noise suppression.");
+        } finally {
+            noiseBusy = false;
+            syncNoiseButton();
+            syncLocalControls();
+        }
     }
 
     async function toggleCamera() {
@@ -3431,6 +3484,8 @@
         on($("meeting-mic-btn"), "click", toggleMic);
         on($("meeting-cam-btn"), "click", toggleCamera);
         on($("meeting-share-btn"), "click", toggleShare);
+        on($("meeting-noise-btn"), "click", toggleNoise);
+        syncNoiseButton();
         syncMeetingControls();
         updateMeetingButton();
 

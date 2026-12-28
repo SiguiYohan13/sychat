@@ -1686,9 +1686,10 @@ app.put(
 
     const mime = detectImageMime(body);
 
-    if (!mime || mime !== req.get("content-type")?.split(";")[0]) {
+    /* The browser converts every avatar to JPEG before sending it. */
+    if (mime !== "image/jpeg" || req.get("content-type")?.split(";")[0] !== mime) {
       return res.status(400).json({
-        error: "Unsupported image. Use PNG, JPEG, WebP or GIF.",
+        error: "The avatar must be a JPG image. Reload the page and try again.",
       });
     }
 
@@ -1704,7 +1705,7 @@ app.put(
     let key: string | null = null;
 
     if (storageMode === "b2") {
-      key = newObjectKey(`avatars/${req.session.userId}`);
+      key = `${newObjectKey(`avatars/${req.session.userId}`)}.jpg`;
 
       try {
         await storeObject(key, body, mime);
@@ -3742,7 +3743,8 @@ async function migrateStorageBatch() {
     if (!hasTime()) break;
 
     try {
-      const key = newObjectKey(`avatars/${avatar.id}`);
+      const extension = avatar.avatar_mime === "image/jpeg" ? ".jpg" : "";
+      const key = `${newObjectKey(`avatars/${avatar.id}`)}${extension}`;
 
       await storeObject(key, avatar.avatar_data, avatar.avatar_mime);
 
