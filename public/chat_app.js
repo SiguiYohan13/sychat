@@ -150,10 +150,11 @@
         setTimeout(() => frame.remove(), 3500);
     }
 
-    function formatTime(value) {
+    /* Date and time of a message, in the format of the device. */
+    function formatMessageDate(value) {
         const date = new Date(value);
         if (Number.isNaN(date.getTime())) return "";
-        return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        return date.toLocaleString([], { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
     }
 
     function formatDateTime(value) {
@@ -1425,7 +1426,7 @@
         }
 
         const footer = el("div", `flex items-center gap-2 mt-1${own ? " justify-end" : ""}`);
-        footer.appendChild(el("span", "text-[10px] text-slate-500", formatTime(message.created_at)));
+        footer.appendChild(el("span", "text-[10px] text-slate-500", formatMessageDate(message.created_at)));
 
         const downloadInfo = downloadableMedia(metadata, message.id);
 
