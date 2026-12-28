@@ -1686,10 +1686,13 @@ app.put(
 
     const mime = detectImageMime(body);
 
-    /* The browser converts every avatar to JPEG before sending it. */
-    if (mime !== "image/jpeg" || req.get("content-type")?.split(";")[0] !== mime) {
+    /* Avatars are JPG (the browser converts other images) or GIF. */
+    if (
+      (mime !== "image/jpeg" && mime !== "image/gif") ||
+      req.get("content-type")?.split(";")[0] !== mime
+    ) {
       return res.status(400).json({
-        error: "The avatar must be a JPG image. Reload the page and try again.",
+        error: "The avatar must be a JPG or GIF image. Reload the page and try again.",
       });
     }
 
@@ -1705,7 +1708,8 @@ app.put(
     let key: string | null = null;
 
     if (storageMode === "b2") {
-      key = `${newObjectKey(`avatars/${req.session.userId}`)}.jpg`;
+      const extension = mime === "image/gif" ? "gif" : "jpg";
+      key = `${newObjectKey(`avatars/${req.session.userId}`)}.${extension}`;
 
       try {
         await storeObject(key, body, mime);
@@ -3743,7 +3747,8 @@ async function migrateStorageBatch() {
     if (!hasTime()) break;
 
     try {
-      const extension = avatar.avatar_mime === "image/jpeg" ? ".jpg" : "";
+      const extension =
+        { "image/jpeg": ".jpg", "image/gif": ".gif" }[String(avatar.avatar_mime)] ?? "";
       const key = `${newObjectKey(`avatars/${avatar.id}`)}${extension}`;
 
       await storeObject(key, avatar.avatar_data, avatar.avatar_mime);

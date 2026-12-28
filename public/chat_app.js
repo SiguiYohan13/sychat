@@ -431,6 +431,15 @@
                 throw new Error("Use a PNG, JPEG, WebP or GIF image.");
             }
 
+            if (file.type === "image/gif") {
+                /* Keep the animation: a GIF is sent as it is. */
+                if (file.size > AVATAR_MAX_BYTES) {
+                    throw new Error("GIF is too large (max 512 KB).");
+                }
+                await uploadAvatarBlob(file);
+                return;
+            }
+
             const source = await loadImageSource(file);
             await uploadAvatarBlob(await squareAvatarBlob(source));
         } catch (error) {
